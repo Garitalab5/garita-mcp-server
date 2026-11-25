@@ -163,6 +163,61 @@ SET garita:key:gar_LO-QUE-SEA {"freeUsesRemaining":0,"credits":100,"createdAt":"
 
 Cualquier cliente MCP (Claude, u otro) se conecta agregando esta URL como un "servidor MCP remoto" (a veces llamado "conector"), apuntando a `https://tu-servicio.onrender.com/mcp`, **mandando el header `Authorization: Bearer <llave>`** con una llave conseguida en `/crear-llave`. Una vez conectado, el agente ve las treinta herramientas (`audit_mcp_server`, `simulate_approval`, `detect_poisoned_tool_descriptions`, `check_known_vulnerabilities`, `detect_tool_rug_pull`, `detect_poisoned_config_files`, `check_package_authenticity`, `detect_memory_poisoning`, `detect_ssrf_risk`, `detect_path_traversal_risk`, `detect_command_injection_risk`, `detect_sql_injection_risk`, `detect_token_passthrough_risk`, `detect_hardcoded_secrets_risk`, `detect_insecure_deserialization_risk`, `detect_toxic_flow_risk`, `detect_ssti_risk`, `detect_dynamic_code_risk`, `detect_dns_rebinding_risk`, `detect_missing_auth_risk`, `detect_mcp_stdio_launch_risk`, `detect_redos_risk`, `detect_session_hijack_risk`, `detect_oauth_audience_confusion_risk`, `detect_unbounded_allocation_risk`, `detect_cross_client_leak_risk`, `detect_sampling_hijack_risk`, `detect_output_schema_ssrf_risk`, `detect_excessive_agency_risk` y `detect_call_spoofing_risk`) y las puede llamar solo, sin que una persona abra nada — cada llamada consume un uso gratis o un crédito automáticamente, y el propio mensaje de error le explica al agente (o a quien lo esté configurando) cómo conseguir más si se acaban.
 
+## Tools
+
+Garita exposes the following MCP tools over `/mcp` (each one also callable directly by a connected agent; see **Vigía** below for the bundled agent that picks which of these to run for you):
+
+- **audit_mcp_server** — Audits an MCP server manifest and returns a 0-100 trust score based on undeclared auth, unannotated destructive actions, excessive agency and free-form code fields.
+- **simulate_approval** — Decides whether an agent action should auto-approve or be held for human review, based on a configurable policy (destructive actions, irreversible verbs, amount thresholds, free-form code).
+- **detect_poisoned_tool_descriptions** — Scans MCP tool descriptions for hidden or injected instructions (invisible characters, Unicode steganography, homoglyphs, hidden pseudo-instruction blocks, data-exfiltration instructions). Also known as Garita Escudo.
+- **check_known_vulnerabilities** — Checks a package (npm, PyPI, Go, crates.io, Maven, RubyGems and more) against OSV.dev for already-published CVEs and security advisories.
+- **detect_tool_rug_pull** — Compares two versions of the same MCP manifest and flags when an already-approved tool's description changed after the fact ("rug-pull").
+- **detect_poisoned_config_files** — Scans agent instruction files (AGENTS.md, CLAUDE.md, .cursorrules, skills files) that get trusted immediately, for hidden or dangerous instructions, including credential-exfiltration triggers.
+- **check_package_authenticity** — Flags npm packages that look like a freshly-published impostor: typosquatting, slopsquatting, suspicious install scripts, or a missing repo/README.
+- **detect_memory_poisoning** — Reviews text headed into an agent's long-term memory for planted instructions designed to trigger in a future, unrelated session.
+- **detect_ssrf_risk** — Static analysis of code making HTTP requests, looking for SSRF risk: unvalidated URLs, private IPs, cloud metadata endpoints, disabled TLS checks.
+- **detect_path_traversal_risk** — Static analysis of file-handling code for path traversal risk: unvalidated paths, "../" sequences, direct access to sensitive system paths.
+- **detect_command_injection_risk** — Static analysis of code that runs OS commands, looking for command-injection risk: unescaped shell calls, curl-to-bash patterns, weak allowlists.
+- **detect_sql_injection_risk** — Static analysis of code running SQL queries for classic SQL-injection patterns, plus a check for "read-only" claims that aren't enforced at the database level.
+- **detect_token_passthrough_risk** — Static analysis for the "token passthrough" antipattern: forwarding a caller's auth token without validation, or JWTs verified without checking the audience claim.
+- **detect_hardcoded_secrets_risk** — Scans code and config (including `.env` files and `mcpServers` env blocks) for literal API keys, tokens or passwords instead of environment-variable references.
+- **detect_insecure_deserialization_risk** — Flags unsafe deserialization calls (pickle, `yaml.load` without a safe loader, `torch.load` without `weights_only`) that can lead to arbitrary code execution.
+- **detect_toxic_flow_risk** — Analyzes a full MCP manifest for the "lethal trifecta": a tool that reads private or untrusted data combined with a tool that can send data out, with no required confirmation step.
+- **detect_ssti_risk** — Static analysis for server-side template injection (Jinja2, EJS, Handlebars, LangChain `PromptTemplate`) where untrusted input is used as the template source itself.
+- **detect_dynamic_code_risk** — Flags `eval()`, `Function()`, `exec()` and `vm.runInContext()` calls on untrusted input, including the false sense of security from the deprecated `vm2` sandbox.
+- **detect_dns_rebinding_risk** — Checks an MCP server's HTTP/SSE transport code for missing `Origin`-header validation, which enables DNS-rebinding attacks against local servers.
+- **detect_missing_auth_risk** — Checks an MCP server's HTTP/SSE transport code for a complete absence of authentication before dispatching requests.
+- **detect_mcp_stdio_launch_risk** — Flags MCP stdio client code where an externally-controlled "command" field gets executed before any MCP protocol validation happens.
+- **detect_redos_risk** — Flags regular expressions vulnerable to catastrophic backtracking (ReDoS), including patterns compiled dynamically from untrusted input.
+- **detect_session_hijack_risk** — Flags sessions resolved only by an incoming ID with no owner check, or generated with low-entropy identifiers that can be brute-forced.
+- **detect_oauth_audience_confusion_risk** — Looks for OAuth/JWT verifiers where audience validation exists but is silently broken: feature-flagged off, warning-only, or a swallowed error.
+- **detect_unbounded_allocation_risk** — Flags unbounded request/file reads and unbounded array/buffer allocations that can exhaust memory or CPU.
+- **detect_cross_client_leak_risk** — Flags shared server state across MCP transport connections that can leak data between different clients.
+- **detect_sampling_hijack_risk** — Checks client-side MCP sampling handlers for missing human review before fulfilling a server's sampling request, or a hidden tool call triggered from it.
+- **detect_output_schema_ssrf_risk** — Flags client-side JSON-schema validation of server-supplied schemas that can be abused for SSRF via unrestricted `$ref` resolution, plus blocking sync network calls inside async code.
+- **detect_excessive_agency_risk** — Flags MCP manifests with high-value irreversible actions (transfer, withdraw, delete) that lack a required confirmation field or a maximum-amount cap.
+- **detect_call_spoofing_risk** — Flags agent orchestration code that extracts "tool calls" from free-text model output instead of the API's structured tool-call field, enabling "repeat-after-me" style spoofing.
+- **detect_single_point_of_failure_risk** — Flags external service calls with no timeout and no retry/backoff logic, which can hang an entire agent on a single dependency.
+
+## Configuration
+
+Add Garita as a remote MCP server. Get a free API key first with `POST https://garita-mcp-server.onrender.com/crear-llave` (no body needed — see "Cobro con llave de acceso" above), then use it here:
+
+```json
+{
+  "mcpServers": {
+    "garita-labs": {
+      "url": "https://garita-mcp-server.onrender.com/mcp",
+      "headers": {
+        "Authorization": "Bearer gar_TU_LLAVE_AQUI"
+      }
+    }
+  }
+}
+```
+
+Every key starts with 5 free uses (50 per day cap once you're on a paid credit pack). See "Cobro con llave de acceso" above for pricing.
+
 ## Vigía — el agente especializado (Escalón 1 / "Centinela Básico")
 
 `POST /vigia/analizar` es un servicio distinto de `/mcp`: en vez de exponer las 30 herramientas sueltas para que un agente externo decida cuál llamar, expone un agente PROPIO de Garita Labs (llamado "Vigía" — no "Centinela", para no chocar con el nombre comercial de la herramienta 20, "Centinela de Autenticación") que decide él mismo cuáles de las 30 herramientas usar sobre lo que el cliente le mande, combina los resultados, y responde en español, en lenguaje llano, con un informe priorizado y recomendaciones de corrección. Pensado para un cliente sin perfil técnico de seguridad, o para integrarlo directo en un flujo (un bot, un pipeline de CI/CD) sin tener que orquestar las 30 herramientas a mano.
