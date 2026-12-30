@@ -52,6 +52,7 @@ const coingate = require('./lib/coingate');
 const paypal = require('./lib/paypal');
 const vigia = require('./lib/vigia');
 const ventas = require('./lib/ventas');
+const { PAQUETES, PAQUETES_AUTOSERVICIO } = require('./lib/paquetes');
 
 function extractApiKey(req) {
   const header = req.headers['authorization'] || '';
@@ -1393,6 +1394,8 @@ function allowWebOrigin(req, res, next) {
 app.use('/crear-llave', allowWebOrigin);
 app.use('/comprar-creditos', allowWebOrigin);
 app.use('/comprar-creditos-paypal', allowWebOrigin);
+app.use('/suscribirse-paquete', allowWebOrigin);
+app.use('/consultar-paquete', allowWebOrigin);
 app.use('/ventas/chat', allowWebOrigin);
 
 app.get('/', (req, res) => {
@@ -1411,7 +1414,17 @@ app.get('/', (req, res) => {
     '  GET  /paypal/retorno           — (uso interno, a donde PayPal manda al comprador después de aprobar el pago)\n' +
     '  POST /mcp                      — endpoint MCP, ver README para conectarlo desde un agente\n' +
     '  POST /vigia/analizar           — { apiKey, mensaje } → el agente Vigía analiza y responde en español\n' +
-    '  POST /ventas/chat              — { mensaje, historial? } → chat público de ventas (sin llave), responde dudas sobre Garita\n'
+    '  POST /ventas/chat              — { mensaje, historial? } → chat público de ventas (sin llave), responde dudas sobre Garita\n\n' +
+    'Paquetes "superagente" de Vigía (mensualidad, chico/mediano autoservicio con PayPal, grande a la medida):\n' +
+    '  POST /suscribirse-paquete        — { apiKey, paquete: "chico"|"mediano" } → devuelve un link de PayPal para suscribirse\n' +
+    '  GET  /paypal/suscripcion-retorno — (uso interno, a donde PayPal manda al comprador después de aprobar la suscripción)\n' +
+    '  POST /paypal/webhook-suscripciones — (uso interno de PayPal, no lo llames a mano)\n' +
+    '  GET  /consultar-paquete?apiKey=   — consulta el paquete activo (si hay) de una llave\n' +
+    '  POST /cancelar-paquete            — { apiKey } → cancela el paquete activo de una llave\n' +
+    '  POST /vigia/servidores            — { apiKey, nombre, mensaje } → agrega un servidor vigilado (paquete grande)\n' +
+    '  GET  /vigia/servidores?apiKey=    — lista los servidores vigilados de una llave\n' +
+    '  DELETE /vigia/servidores?apiKey=&id= — quita un servidor vigilado\n' +
+    '  POST /vigia/analizar-todos        — { apiKey } → corre Vigía sobre todos los servidores vigilados (paquete grande)\n'
   );
 });
 
@@ -1714,6 +1727,256 @@ app.post('/vigia/analizar', async (req, res) => {
     }
     console.error('Error en /vigia/analizar:', err);
     res.status(500).json({ error: true, message: err.message || 'No se pudo completar el análisis.' });
+  }
+});
+
+// ---------- paquetes "superagente" de Vigía (mensualidad vía PayPal Subscriptions) ----------
+// A diferencia de /comprar-creditos* (compra de una sola vez), esto es un
+// cobro MENSUAL recurrente que, mientras esté activo, hace gratis en Vigía
+// las herramientas de ese paquete (ver lib/paquetes.js y lib/vigia.js). El
+// paquete grande no tiene plan fijo acá a propósito — se vende a la medida
+// (William lo activa a mano con POST interno, no hay autoservicio para él).
+
+function planIdDe(paquete) {
+  if (paquete === 'chico') return process.env.PAYPAL_PLAN_ID_CHICO;
+  if (paquete === 'mediano') return process.env.PAYPAL_PLAN_ID_MEDIANO;
+  return null;
+}
+
+app.post('/suscribirse-paquete', async (req, res) => {
+  try {
+    const apiKey = String((req.body && req.body.apiKey) || '');
+    const paquete = String((req.body && req.body.paquete) || '');
+    const record = await licensing.getKeyRecord(apiKey);
+    if (!record) {
+      return res.status(404).json({ error: true, message: 'Llave no encontrada. Crea una primero en POST /crear-llave.' });
+    }
+    if (!PAQUETES_AUTOSERVICIO.includes(paquete)) {
+      return res.status(400).json({
+        error: true,
+        message: 'Ese paquete no se contrata solo. Opciones de autoservicio: ' + PAQUETES_AUTOSERVICIO.join(', ') + '. El paquete grande se vende a la medida — escribe a williamdanielramirez@gmail.com.'
+      });
+    }
+    const planId = planIdDe(paquete);
+    if (!planId) {
+      return res.status(503).json({ error: true, message: 'Los paquetes todavía no están configurados en este servidor (falta el plan de PayPal). Vuelve a intentarlo más tarde.' });
+    }
+
+    const base = publicBaseUrl(req);
+    const { payment_url, paypalSubscriptionId } = await paypal.createSubscription({
+      planId,
+      customId: apiKey,
+      returnUrl: base + '/paypal/suscripcion-retorno',
+      cancelUrl: base + '/paypal/cancelado'
+    });
+    await licensing.createSubscriptionRecord(paypalSubscriptionId, { apiKey, paquete });
+
+    res.json({
+      payment_url,
+      paypalSubscriptionId,
+      paquete: PAQUETES[paquete].label,
+      precio: PAQUETES[paquete].precio_amount + ' ' + PAQUETES[paquete].precio_currency + '/mes',
+      nota: 'Vas a volver a este sitio automáticamente después de aprobar la suscripción en PayPal — ahí se activa el paquete solo.'
+    });
+  } catch (err) {
+    console.error('Error en /suscribirse-paquete:', err);
+    res.status(500).json({ error: true, message: 'No se pudo crear la suscripción: ' + err.message });
+  }
+});
+
+// A donde PayPal manda de vuelta al comprador después de aprobar la
+// suscripción (application_context.return_url en createSubscription).
+// PayPal agrega ?subscription_id=I-XXXX.
+app.get('/paypal/suscripcion-retorno', async (req, res) => {
+  const subscriptionId = String(req.query.subscription_id || '');
+  try {
+    const subRecord = await licensing.getSubscriptionRecord(subscriptionId);
+    if (!subRecord) {
+      return res.status(404).send(paginaPago('Suscripción no encontrada', 'No encontramos esta suscripción. Si ya la aprobaste, escríbenos a williamdanielramirez@gmail.com con el ID ' + (subscriptionId || '(vacío)') + ' y lo revisamos a mano.', '#9C3B2E'));
+    }
+
+    const live = await paypal.getSubscription(subscriptionId);
+    if (live.status === 'ACTIVE') {
+      await licensing.activarPaquete(subRecord.apiKey, { paquete: subRecord.paquete, paypalSubscriptionId: subscriptionId });
+      await licensing.updateSubscriptionRecord(subscriptionId, { status: 'active' });
+      return res.send(paginaPago('¡Paquete activado!', 'Tu paquete "' + PAQUETES[subRecord.paquete].nombre + '" ya está activo. Las herramientas que incluye son gratis a través de Vigía (POST /vigia/analizar) mientras la suscripción siga activa.', '#2F6B4F'));
+    }
+    res.send(paginaPago('Suscripción pendiente', 'Tu suscripción todavía no quedó activa del lado de PayPal (estado: ' + (live.status || 'desconocido') + '). Si crees que ya la aprobaste, escríbenos a williamdanielramirez@gmail.com con el ID ' + subscriptionId + '.', '#A9701C'));
+  } catch (err) {
+    console.error('Error en /paypal/suscripcion-retorno:', err);
+    res.status(500).send(paginaPago('Algo salió mal', 'No pudimos confirmar tu suscripción automáticamente. Si ya la aprobaste, escríbenos a williamdanielramirez@gmail.com con el ID ' + (subscriptionId || '(vacío)') + ' y la activamos a mano — no se pierde.', '#9C3B2E'));
+  }
+});
+
+// Webhook de PayPal para los eventos de la suscripción (se registra la URL
+// una sola vez en el dashboard de PayPal — ver scripts/crear-planes-paypal.js).
+// A diferencia de /coingate/webhook (token compartido simple), PayPal firma
+// cada evento de verdad, así que acá SÍ se verifica la firma contra su
+// propia API antes de confiar en nada.
+app.post('/paypal/webhook-suscripciones', async (req, res) => {
+  try {
+    const evento = req.body || {};
+    let valido = false;
+    try {
+      valido = await paypal.verifyWebhookSignature(req.headers, evento);
+    } catch (verifyErr) {
+      console.error('No se pudo verificar la firma del webhook de PayPal:', verifyErr.message);
+    }
+    if (!valido) {
+      console.warn('Webhook de PayPal con firma inválida o no verificable, se ignora. event_type:', evento.event_type);
+      return res.status(200).send('ok'); // no es un 4xx a propósito, ver nota en /coingate/webhook
+    }
+
+    const tipo = String(evento.event_type || '');
+    const resource = evento.resource || {};
+    const subscriptionId = String(resource.id || resource.billing_agreement_id || '');
+    if (!subscriptionId) {
+      console.warn('Webhook de PayPal sin subscription id reconocible:', tipo);
+      return res.status(200).send('ok');
+    }
+    const subRecord = await licensing.getSubscriptionRecord(subscriptionId);
+    if (!subRecord) {
+      console.warn('Webhook de PayPal para una suscripción desconocida:', subscriptionId);
+      return res.status(200).send('ok');
+    }
+
+    if (tipo === 'BILLING.SUBSCRIPTION.ACTIVATED') {
+      await licensing.activarPaquete(subRecord.apiKey, { paquete: subRecord.paquete, paypalSubscriptionId: subscriptionId });
+      await licensing.updateSubscriptionRecord(subscriptionId, { status: 'active' });
+    } else if (tipo === 'BILLING.SUBSCRIPTION.CANCELLED' || tipo === 'BILLING.SUBSCRIPTION.EXPIRED') {
+      await licensing.setPaqueteEstado(subRecord.apiKey, 'cancelado');
+      await licensing.updateSubscriptionRecord(subscriptionId, { status: 'cancelled' });
+    } else if (tipo === 'BILLING.SUBSCRIPTION.SUSPENDED' || tipo === 'PAYMENT.SALE.REFUNDED' || tipo === 'PAYMENT.SALE.REVERSED') {
+      await licensing.setPaqueteEstado(subRecord.apiKey, 'suspendido');
+      await licensing.updateSubscriptionRecord(subscriptionId, { status: 'suspended' });
+    } else if (tipo === 'PAYMENT.SALE.COMPLETED') {
+      // Cobro mensual renovado con éxito: si venía suspendida por un pago
+      // fallido anterior, se reactiva.
+      if (subRecord.status === 'suspended') {
+        await licensing.activarPaquete(subRecord.apiKey, { paquete: subRecord.paquete, paypalSubscriptionId: subscriptionId });
+        await licensing.updateSubscriptionRecord(subscriptionId, { status: 'active' });
+      }
+    }
+    res.status(200).send('ok');
+  } catch (err) {
+    console.error('Error en /paypal/webhook-suscripciones:', err);
+    res.status(200).send('ok'); // ver nota en /coingate/webhook: siempre 200 para evitar reintentos en cascada
+  }
+});
+
+app.get('/consultar-paquete', async (req, res) => {
+  try {
+    const apiKey = String(req.query.apiKey || '');
+    const record = await licensing.getKeyRecord(apiKey);
+    if (!record) return res.status(404).json({ error: true, message: 'Llave no encontrada.' });
+    const info = await licensing.getPaqueteInfo(apiKey);
+    const servidores = info.paquete ? await licensing.listServidoresVigilados(apiKey) : [];
+    res.json({
+      paquete: info.paquete,
+      paqueteEstado: info.paqueteEstado,
+      paqueteActivadoEl: info.paqueteActivadoEl,
+      herramientasIncluidas: info.paquete ? PAQUETES[info.paquete].herramientas : [],
+      servidoresVigilados: servidores.length,
+      maxServidores: info.paquete ? PAQUETES[info.paquete].maxServidores : 0
+    });
+  } catch (err) {
+    console.error('Error en /consultar-paquete:', err);
+    res.status(500).json({ error: true, message: 'No se pudo consultar el paquete.' });
+  }
+});
+
+app.post('/cancelar-paquete', async (req, res) => {
+  try {
+    const apiKey = String((req.body && req.body.apiKey) || '');
+    const info = await licensing.getPaqueteInfo(apiKey);
+    if (!info || !info.paquete) {
+      return res.status(404).json({ error: true, message: 'Esta llave no tiene ningún paquete activo.' });
+    }
+    if (info.paypalSubscriptionId) {
+      try {
+        await paypal.cancelSubscription(info.paypalSubscriptionId, 'Cancelado por el cliente desde Garita Labs');
+      } catch (cancelErr) {
+        // Si ya estaba cancelada del lado de PayPal (o cualquier otro error
+        // de PayPal), igual se refleja la cancelación acá — no tiene sentido
+        // dejar al cliente pagando algo que ya quiere cancelar por un error
+        // de comunicación con PayPal.
+        console.warn('No se pudo cancelar en PayPal (se cancela igual del lado de Garita):', cancelErr.message);
+      }
+    }
+    await licensing.setPaqueteEstado(apiKey, 'cancelado');
+    res.json({ ok: true, mensaje: 'Paquete cancelado. Dejará de renovarse el próximo mes.' });
+  } catch (err) {
+    console.error('Error en /cancelar-paquete:', err);
+    res.status(500).json({ error: true, message: 'No se pudo cancelar el paquete.' });
+  }
+});
+
+// ---------- servidores vigilados (paquete grande) ----------
+
+app.post('/vigia/servidores', async (req, res) => {
+  try {
+    const apiKey = extractApiKey(req) || String((req.body && req.body.apiKey) || '');
+    const info = await licensing.getPaqueteInfo(apiKey);
+    if (!info || info.paquete !== 'grande' || info.paqueteEstado !== 'activo') {
+      return res.status(403).json({ error: true, message: 'Vigilar varios servidores es parte del paquete grande. Esta llave no tiene un paquete grande activo.' });
+    }
+    const nombre = String((req.body && req.body.nombre) || '');
+    const mensaje = String((req.body && req.body.mensaje) || '');
+    if (!nombre.trim() || !mensaje.trim()) {
+      return res.status(400).json({ error: true, message: 'Debes enviar "nombre" y "mensaje" (el código/manifiesto de ese servidor).' });
+    }
+    const servidor = await licensing.addServidorVigilado(apiKey, { nombre, mensaje }, PAQUETES.grande.maxServidores);
+    res.json({ ok: true, servidor: { id: servidor.id, nombre: servidor.nombre, creadoEl: servidor.creadoEl } });
+  } catch (err) {
+    console.error('Error en POST /vigia/servidores:', err);
+    res.status(400).json({ error: true, message: err.message || 'No se pudo agregar el servidor.' });
+  }
+});
+
+app.get('/vigia/servidores', async (req, res) => {
+  try {
+    const apiKey = extractApiKey(req) || String(req.query.apiKey || '');
+    const info = await licensing.getPaqueteInfo(apiKey);
+    if (!info || info.paquete !== 'grande') {
+      return res.status(403).json({ error: true, message: 'Vigilar varios servidores es parte del paquete grande.' });
+    }
+    const servidores = await licensing.listServidoresVigilados(apiKey);
+    res.json({ servidores: servidores.map((s) => ({ id: s.id, nombre: s.nombre, creadoEl: s.creadoEl })) });
+  } catch (err) {
+    console.error('Error en GET /vigia/servidores:', err);
+    res.status(500).json({ error: true, message: 'No se pudo listar los servidores.' });
+  }
+});
+
+app.delete('/vigia/servidores', async (req, res) => {
+  try {
+    const apiKey = extractApiKey(req) || String(req.query.apiKey || '');
+    const id = String(req.query.id || '');
+    const info = await licensing.getPaqueteInfo(apiKey);
+    if (!info || info.paquete !== 'grande') {
+      return res.status(403).json({ error: true, message: 'Vigilar varios servidores es parte del paquete grande.' });
+    }
+    const borrado = await licensing.removeServidorVigilado(apiKey, id);
+    if (!borrado) return res.status(404).json({ error: true, message: 'No se encontró un servidor vigilado con ese id.' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error en DELETE /vigia/servidores:', err);
+    res.status(500).json({ error: true, message: 'No se pudo quitar el servidor.' });
+  }
+});
+
+app.post('/vigia/analizar-todos', async (req, res) => {
+  try {
+    const apiKey = extractApiKey(req) || String((req.body && req.body.apiKey) || '');
+    const resultado = await vigia.analizarTodos({ apiKey });
+    res.json(resultado);
+  } catch (err) {
+    if (/ANTHROPIC_API_KEY/.test(err.message || '')) {
+      console.error('Vigía no está configurado:', err.message);
+      return res.status(503).json({ error: true, message: err.message });
+    }
+    console.error('Error en /vigia/analizar-todos:', err);
+    res.status(400).json({ error: true, message: err.message || 'No se pudo completar el análisis.' });
   }
 });
 
